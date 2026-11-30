@@ -6,6 +6,10 @@ import {
   ButtonStyleTypes,
 } from "discord-interactions";
 
+// RobotEvents moved to events.vex.com in May 2026; the old host returns 404.
+const EVENTS_SITE = "https://events.vex.com";
+const EVENTS_API = `${EVENTS_SITE}/api/v2`;
+
 // Club numbers stay the same every season; the letter suffixes (44244N, 44244D, ...)
 // change year to year, so the actual teams are looked up on RobotEvents.
 // Override with the TEAM_PREFIXES var in wrangler.toml (comma-separated).
@@ -33,13 +37,23 @@ async function fetchRobotEvents(url, token) {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
     },
+    redirect: "manual",
   });
 
   if (!response.ok) {
-    console.error(`Failed to fetch from ${url}: ${response.status}`);
+    const hint =
+      response.status === 401 || response.status === 403
+        ? " (ROBOT_EVENTS_TOKEN rejected; create a new one at events.vex.com/api/v2)"
+        : "";
+    console.error(`Failed to fetch from ${url}: ${response.status}${hint}`);
     return null;
   }
-  return await response.json();
+  try {
+    return await response.json();
+  } catch {
+    console.error(`Non-JSON response from ${url}`);
+    return null;
+  }
 }
 
 function compareTeamNumbers(a, b) {
@@ -55,7 +69,7 @@ async function queryTeams(numbers, token, registeredOnly) {
   if (registeredOnly) params.append("registered", "true");
 
   const data = await fetchRobotEvents(
-    `https://www.robotevents.com/api/v2/teams?${params}`,
+    `${EVENTS_API}/teams?${params}`,
     token
   );
   if (!data?.data) return null;
@@ -95,7 +109,9 @@ async function getTeams(env) {
     );
   }
 
-  teamCache = { key: cacheKey, teams, fetchedAt: Date.now() };
+  if (teams.length > 0) {
+    teamCache = { key: cacheKey, teams, fetchedAt: Date.now() };
+  }
   return teams;
 }
 
@@ -151,7 +167,7 @@ function buildEmbed(events, teamFilter = null) {
       dateString = `🗓️ <t:${ts}:D> (<t:${ts}:R>)`;
     }
 
-    const eventUrl = `https://www.robotevents.com/robot-competitions/vex-robotics-competition/${e.sku}.html`;
+    const eventUrl = `${EVENTS_SITE}/robot-competitions/vex-robotics-competition/${e.sku}.html`;
 
     return {
       name: e.name.length > 61 ? "\n" + e.name.slice(0, 61) : "\n" + e.name,
@@ -243,7 +259,7 @@ export default {
         const startStr = seasonStart.toISOString().split("T")[0];
 
         const eventPromises = validTeamInfos.map((info) => {
-          const url = `https://www.robotevents.com/api/v2/events?team[]=${info.id}&start=${startStr}&per_page=50`;
+          const url = `${EVENTS_API}/events?team[]=${info.id}&start=${startStr}&per_page=50`;
           return fetchRobotEvents(url, env.ROBOT_EVENTS_TOKEN).then((data) => ({
             team: info.number,
             events: data?.data || [],

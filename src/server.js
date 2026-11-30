@@ -6,7 +6,26 @@ import {
   ButtonStyleTypes,
 } from "discord-interactions";
 
-const TEAMS = ["44244N", "44244D", "44244R", "44244C", "44244G", "44344S"];
+// Club numbers stay the same every season; the letter suffixes (44244N, 44244D, ...)
+// change year to year, so the actual teams are looked up on RobotEvents.
+// Override with the TEAM_PREFIXES var in wrangler.toml (comma-separated).
+const DEFAULT_TEAM_PREFIXES = ["44244", "44344"];
+const TEAM_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+const TEAM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+// Discord allows 5 rows of 5 buttons; one slot is reserved for "Show All".
+const MAX_TEAM_BUTTONS = 24;
+
+let teamCache = { key: null, teams: null, fetchedAt: 0 };
+
+function getTeamPrefixes(env) {
+  const raw = env.TEAM_PREFIXES;
+  if (!raw) return DEFAULT_TEAM_PREFIXES;
+  const prefixes = raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return prefixes.length > 0 ? prefixes : DEFAULT_TEAM_PREFIXES;
+}
 
 async function fetchRobotEvents(url, token) {
   const response = await fetch(url, {
@@ -23,14 +42,61 @@ async function fetchRobotEvents(url, token) {
   return await response.json();
 }
 
-async function getTeamId(teamNumber, token) {
-  const url = `https://www.robotevents.com/api/v2/teams?number[]=${teamNumber}&myTeams=false&program[]=1&per_page=1`;
-  const data = await fetchRobotEvents(url, token);
-  if (data && data.data && data.data.length > 0) {
-    return { number: teamNumber, id: data.data[0].id };
+function compareTeamNumbers(a, b) {
+  return a.number.localeCompare(b.number, "en", { numeric: true });
+}
+
+async function queryTeams(numbers, token, registeredOnly) {
+  const params = new URLSearchParams();
+  numbers.forEach((n) => params.append("number[]", n));
+  params.append("program[]", "1");
+  params.append("myTeams", "false");
+  params.append("per_page", "250");
+  if (registeredOnly) params.append("registered", "true");
+
+  const data = await fetchRobotEvents(
+    `https://www.robotevents.com/api/v2/teams?${params}`,
+    token
+  );
+  if (!data?.data) return null;
+  return data.data.map((t) => ({ number: t.number, id: t.id }));
+}
+
+// Finds every team under the club prefixes (e.g. 44244A–44244Z) on RobotEvents,
+// preferring teams registered for the current season.
+async function getTeams(env) {
+  const prefixes = getTeamPrefixes(env);
+  const cacheKey = prefixes.join(",");
+  if (
+    teamCache.key === cacheKey &&
+    teamCache.teams &&
+    Date.now() - teamCache.fetchedAt < TEAM_CACHE_TTL_MS
+  ) {
+    return teamCache.teams;
   }
-  console.error(`Could not find ID for team ${teamNumber}`);
-  return null;
+
+  const candidates = prefixes.flatMap((p) => TEAM_LETTERS.map((l) => p + l));
+  const token = env.ROBOT_EVENTS_TOKEN;
+
+  let teams = await queryTeams(candidates, token, true);
+  // Between seasons nobody may be registered yet; fall back to every team on file.
+  if (teams && teams.length === 0) {
+    teams = await queryTeams(candidates, token, false);
+  }
+  if (!teams) {
+    console.error("Could not look up teams on RobotEvents");
+    return teamCache.teams || [];
+  }
+
+  teams.sort(compareTeamNumbers);
+  if (teams.length > MAX_TEAM_BUTTONS) {
+    console.warn(
+      `Found ${teams.length} teams; only the first ${MAX_TEAM_BUTTONS} get buttons`
+    );
+  }
+
+  teamCache = { key: cacheKey, teams, fetchedAt: Date.now() };
+  return teams;
 }
 
 function getTimestampWithTime(dateString, targetHourLocal) {
@@ -108,8 +174,8 @@ function buildEmbed(events, teamFilter = null) {
   };
 }
 
-function buildButtons(selectedTeam = null) {
-  const buttons = TEAMS.map((team) => ({
+function buildButtons(teamNumbers, selectedTeam = null) {
+  const buttons = teamNumbers.slice(0, MAX_TEAM_BUTTONS).map((team) => ({
     type: MessageComponentTypes.BUTTON,
     custom_id: `filter_${team}`,
     style:
@@ -119,26 +185,21 @@ function buildButtons(selectedTeam = null) {
     label: team,
   }));
 
-  buttons.unshift({
+  buttons.push({
     type: MessageComponentTypes.BUTTON,
     custom_id: "filter_all",
-    style:
-      selectedTeam === null
-        ? ButtonStyleTypes.SECONDARY
-        : ButtonStyleTypes.SECONDARY,
+    style: ButtonStyleTypes.SECONDARY,
     label: "Show All",
   });
 
-  const row1 = {
-    type: MessageComponentTypes.ACTION_ROW,
-    components: buttons.slice(1, 6),
-  };
-  const row2 = {
-    type: MessageComponentTypes.ACTION_ROW,
-    components: [buttons[6], buttons[0]],
-  };
-
-  return [row1, row2];
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 5) {
+    rows.push({
+      type: MessageComponentTypes.ACTION_ROW,
+      components: buttons.slice(i, i + 5),
+    });
+  }
+  return rows;
 }
 
 export default {
@@ -174,16 +235,8 @@ export default {
         );
       }
 
-      const fetchAllData = async () => {
-        if (!env.ROBOT_EVENTS_TOKEN) return [];
-
-        const teamIdPromises = TEAMS.map((team) =>
-          getTeamId(team, env.ROBOT_EVENTS_TOKEN)
-        );
-        const teamInfos = await Promise.all(teamIdPromises);
-        const validTeamInfos = teamInfos.filter((t) => t !== null);
-
-        if (validTeamInfos.length === 0) return [];
+      const fetchAllData = async (validTeamInfos) => {
+        if (!env.ROBOT_EVENTS_TOKEN || validTeamInfos.length === 0) return [];
 
         const seasonStart = new Date();
         seasonStart.setMonth(seasonStart.getMonth() - 5);
@@ -270,13 +323,19 @@ export default {
         return Array.from(eventMap.values());
       };
 
+      const loadTeamsAndEvents = async () => {
+        const teams = env.ROBOT_EVENTS_TOKEN ? await getTeams(env) : [];
+        const events = await fetchAllData(teams);
+        return { teamNumbers: teams.map((t) => t.number), events };
+      };
+
       if (interaction.type === InteractionType.APPLICATION_COMMAND) {
         const { name } = interaction.data;
 
         if (name === "competitions") {
-          const events = await fetchAllData();
+          const { teamNumbers, events } = await loadTeamsAndEvents();
           const embed = buildEmbed(events, null);
-          const components = buildButtons(null);
+          const components = buildButtons(teamNumbers, null);
 
           return new Response(
             JSON.stringify({
@@ -298,9 +357,9 @@ export default {
           const teamFilter =
             customId === "filter_all" ? null : customId.replace("filter_", "");
 
-          const events = await fetchAllData();
+          const { teamNumbers, events } = await loadTeamsAndEvents();
           const embed = buildEmbed(events, teamFilter);
-          const components = buildButtons(teamFilter);
+          const components = buildButtons(teamNumbers, teamFilter);
 
           return new Response(
             JSON.stringify({

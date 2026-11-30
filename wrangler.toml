@@ -5,3 +5,5 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 # Public variables can go here, secrets should be set via `wrangler secret put`
+# Club number prefixes; the bot finds this season's lettered teams (e.g. 44244A-Z) on RobotEvents.
+TEAM_PREFIXES = "44244,44344"
